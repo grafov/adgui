@@ -16,9 +16,9 @@
 package commands
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -336,9 +336,11 @@ func (v *VPNManager) executeCommand(args ...string) (string, error) {
 	v.applySudoWrap(cmd)
 	prepareCLICommand(cmd)
 
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	outFile, err := attachOutputFile(cmd)
+	if err != nil {
+		return "", err
+	}
+	defer outFile.Close()
 
 	if err := cmd.Start(); err != nil {
 		return "", err
@@ -347,8 +349,12 @@ func (v *VPNManager) executeCommand(args ...string) (string, error) {
 	_, done := v.registerCommand(cmdPath, args, cmd)
 	defer done()
 
-	err := cmd.Wait()
-	return buf.String(), err
+	waitErr := cmd.Wait()
+	output, readErr := readOutputFile(outFile)
+	if waitErr == nil {
+		waitErr = readErr
+	}
+	return output, waitErr
 }
 
 // prepareCLICommand detaches the child from the parent's controlling terminal so
@@ -359,6 +365,46 @@ func prepareCLICommand(cmd *exec.Cmd) {
 	}
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+}
+
+// attachOutputFile wires the command's stdout and stderr to an unlinked
+// temporary file instead of a pipe.
+//
+// Why not a bytes.Buffer: for an io.Writer that is not an *os.File, exec puts
+// an os.Pipe between the child and a copying goroutine in adgui. adgui
+// deliberately detaches CLI children (Setsid) and does not kill them on exit,
+// so when adgui terminates while a (possibly slow, e.g. network-timing-out)
+// adguardvpn-cli is still running, the read end of that pipe dies with adgui.
+// adguardvpn-cli then gets EPIPE on its next print to stdout and kills itself
+// with SIGABRT (a fmt assertion "cannot write to file"), leaving a coredump.
+// A regular file has no reader side and can never fail with EPIPE, so the CLI
+// always survives writing its own output, no matter when adgui exits.
+func attachOutputFile(cmd *exec.Cmd) (*os.File, error) {
+	f, err := os.CreateTemp("", "adgui-cli-output-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp output file: %w", err)
+	}
+	// Unlink right away: the descriptor stays valid and the kernel reclaims
+	// the file on close even if adgui crashes in between.
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("unlink temp output file: %w", err)
+	}
+	cmd.Stdout = f
+	cmd.Stderr = f
+	return f, nil
+}
+
+// readOutputFile returns everything the command wrote to the output file.
+func readOutputFile(f *os.File) (string, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("rewind output file: %w", err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("read output file: %w", err)
+	}
+	return string(data), nil
 }
 
 func (v *VPNManager) registerCommand(path string, args []string, cmd *exec.Cmd) (uint64, func()) {
@@ -680,14 +726,22 @@ func (v *VPNManager) CLIVersion() string {
 	cmd := exec.Command(cmdPath, "--version")
 	v.applySudoWrap(cmd)
 	prepareCLICommand(cmd)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("CLI version error: %v\nOutput: %s\n", err, buf.String())
+	outFile, err := attachOutputFile(cmd)
+	if err != nil {
+		fmt.Printf("CLI version error: %v\n", err)
 		return "unavailable"
 	}
-	output := ansiStripRegex.ReplaceAllString(buf.String(), "")
+	defer outFile.Close()
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("CLI version error: %v\n", err)
+		return "unavailable"
+	}
+	output, err := readOutputFile(outFile)
+	if err != nil {
+		fmt.Printf("CLI version error: %v\n", err)
+		return "unavailable"
+	}
+	output = ansiStripRegex.ReplaceAllString(output, "")
 	output = strings.TrimSpace(output)
 	if output == "" {
 		return "unavailable"
@@ -991,16 +1045,19 @@ func (v *VPNManager) runPrivileged(name string, args ...string) error {
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	outFile, err := attachOutputFile(cmd)
+	if err != nil {
+		return err
+	}
+	defer outFile.Close()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	_, done := v.registerCommand(name, args, cmd)
 	defer done()
 	if err := cmd.Wait(); err != nil {
-		msg := strings.TrimSpace(buf.String())
+		output, _ := readOutputFile(outFile)
+		msg := strings.TrimSpace(output)
 		if msg == "" {
 			return fmt.Errorf("privileged %s: %w", name, err)
 		}
