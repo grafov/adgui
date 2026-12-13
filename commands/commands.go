@@ -1111,7 +1111,7 @@ func (v *VPNManager) runPrivilegedOnce(name string, args []string) (string, erro
 	}
 	outFile, err := attachOutputFile(cmd)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer outFile.Close()
 	if err := cmd.Start(); err != nil {
