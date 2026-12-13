@@ -114,6 +114,7 @@
     "ip_region.cache.checked_at": "проверено {{.Time}}",
     "sudo.prompt.title": "Аутентификация администратора",
     "sudo.prompt.message": "Введите пароль для управления VPN-подключениями:",
+    "sudo.prompt.retry_message": "Неверный пароль. Попробуйте ещё раз:",
     "sudo.prompt.placeholder": "Пароль",
     "sudo.prompt.confirm": "OK",
     "sudo.prompt.cancel": "Отмена",

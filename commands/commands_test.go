@@ -17,6 +17,8 @@ package commands_test
 
 import (
 	"adgui/commands"
+	"adgui/commands/sudowrap"
+	"errors"
 	"os"
 	"sync/atomic"
 	"time"
@@ -263,6 +265,142 @@ var _ = Describe("ParseDNSWarning", func() {
 		needed, path := commands.ParseDNSWarning("VPN is disconnected\n")
 		Expect(needed).To(BeFalse())
 		Expect(path).To(BeEmpty())
+	})
+})
+
+var _ = Describe("EnsureSudoPassword", func() {
+	var (
+		oldHome        string
+		oldSudoWrap    string
+		oldSudoAskpass string
+	)
+
+	BeforeEach(func() {
+		var err error
+		tempHome, err := os.MkdirTemp("", "adgui-ensure-home-*")
+		Expect(err).NotTo(HaveOccurred())
+		oldHome = os.Getenv("HOME")
+		Expect(os.Setenv("HOME", tempHome)).To(Succeed())
+
+		oldSudoWrap = os.Getenv("ADGUARD_SUDO_WRAP")
+		oldSudoAskpass = os.Getenv("ADGUARD_SUDO_ASKPASS")
+		Expect(os.Setenv("ADGUARD_SUDO_WRAP", "1")).To(Succeed())
+		Expect(os.Setenv("ADGUARD_SUDO_ASKPASS", "1")).To(Succeed())
+
+		DeferCleanup(func() {
+			if oldHome != "" {
+				_ = os.Setenv("HOME", oldHome)
+			} else {
+				_ = os.Unsetenv("HOME")
+			}
+			if oldSudoWrap != "" {
+				_ = os.Setenv("ADGUARD_SUDO_WRAP", oldSudoWrap)
+			} else {
+				_ = os.Unsetenv("ADGUARD_SUDO_WRAP")
+			}
+			if oldSudoAskpass != "" {
+				_ = os.Setenv("ADGUARD_SUDO_ASKPASS", oldSudoAskpass)
+			} else {
+				_ = os.Unsetenv("ADGUARD_SUDO_ASKPASS")
+			}
+		})
+	})
+
+	newManager := func(ticketValid func() bool, accept func(password []byte) bool) *commands.VPNManager {
+		mgr := commands.New()
+		DeferCleanup(func() { _ = mgr.Close() })
+		mgr.SudoEnvForTest().SetAuthSeamForTest(ticketValid, func(password []byte) error {
+			if accept(password) {
+				return nil
+			}
+			return sudowrap.ErrInvalidPassword
+		})
+		return mgr
+	}
+
+	It("prompts for the password once and caches it for the rest of the session", func() {
+		mgr := newManager(func() bool { return false }, func(password []byte) bool { return true })
+
+		promptCalls := 0
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			promptCalls++
+			Expect(retry).To(BeFalse())
+			return []byte("secret"), nil
+		})
+
+		Expect(mgr.EnsureSudoPassword()).To(Succeed())
+		Expect(promptCalls).To(Equal(1))
+
+		// The second privileged action in the same session must not prompt again.
+		Expect(mgr.EnsureSudoPassword()).To(Succeed())
+		Expect(promptCalls).To(Equal(1))
+	})
+
+	It("asks again with a retry hint after a rejected password", func() {
+		var retryFlags []bool
+		mgr := newManager(func() bool { return false }, func(password []byte) bool {
+			return string(password) == "correct"
+		})
+
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			retryFlags = append(retryFlags, retry)
+			if len(retryFlags) == 1 {
+				return []byte("wrong"), nil
+			}
+			return []byte("correct"), nil
+		})
+
+		Expect(mgr.EnsureSudoPassword()).To(Succeed())
+		Expect(retryFlags).To(Equal([]bool{false, true}))
+	})
+
+	It("stops asking after repeated rejections", func() {
+		mgr := newManager(func() bool { return false }, func(password []byte) bool { return false })
+
+		promptCalls := 0
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			promptCalls++
+			return []byte("wrong"), nil
+		})
+
+		err := mgr.EnsureSudoPassword()
+		Expect(err).To(MatchError(sudowrap.ErrInvalidPassword))
+		Expect(promptCalls).To(Equal(3))
+	})
+
+	It("returns the prompt error when the user cancels the dialog", func() {
+		mgr := newManager(func() bool { return false }, func(password []byte) bool { return true })
+
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			return nil, errors.New("cancelled")
+		})
+
+		err := mgr.EnsureSudoPassword()
+		Expect(err).To(MatchError("cancelled"))
+	})
+
+	It("does not prompt when the sudo ticket is already valid", func() {
+		mgr := newManager(func() bool { return true }, func(password []byte) bool { return true })
+
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			Fail("prompt must not be called with a valid sudo ticket")
+			return nil, nil
+		})
+
+		Expect(mgr.EnsureSudoPassword()).To(Succeed())
+	})
+
+	It("does not prompt when askpass is disabled", func() {
+		Expect(os.Setenv("ADGUARD_SUDO_ASKPASS", "0")).To(Succeed())
+		mgr := commands.New()
+		DeferCleanup(func() { _ = mgr.Close() })
+
+		mgr.SetPasswordPrompt(func(retry bool) ([]byte, error) {
+			Fail("prompt must not be called when askpass is disabled")
+			return nil, nil
+		})
+
+		Expect(mgr.EnsureSudoPassword()).To(Succeed())
 	})
 })
 

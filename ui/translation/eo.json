@@ -137,6 +137,7 @@
     "ip_region.cache.checked_at": "kontrolita je {{.Time}}",
     "sudo.prompt.title": "Administranta aŭtentigo",
     "sudo.prompt.message": "Enigu vian pasvorton por administri VPN-konektojn:",
+    "sudo.prompt.retry_message": "Malĝusta pasvorto. Reprovu:",
     "sudo.prompt.placeholder": "Pasvorto",
     "sudo.prompt.confirm": "OK",
     "sudo.prompt.cancel": "Nuligi",

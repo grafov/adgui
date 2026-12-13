@@ -34,10 +34,16 @@ func (u *UI) installSudoPasswordPrompt() {
 	u.vpnmgr.SetPasswordPrompt(u.promptSudoPassword)
 }
 
-func (u *UI) promptSudoPassword() ([]byte, error) {
+// promptSudoPassword shows the administrator password dialog and blocks until
+// the user confirms or cancels. It is the callback behind every privileged
+// operation in the session; the collected password is cached by the commands
+// layer and reused, so the dialog opens only when no valid sudo credentials
+// are available. The prompt is invoked again after a rejected password, with
+// retry=true, to tell the user the previous attempt was wrong.
+func (u *UI) promptSudoPassword(retry bool) ([]byte, error) {
 	resultCh := make(chan sudoPromptResult, 1)
 	fyne.Do(func() {
-		u.showSudoPasswordDialog(resultCh)
+		u.showSudoPasswordDialog(resultCh, retry)
 	})
 	res := <-resultCh
 	return res.password, res.err
@@ -48,14 +54,18 @@ type sudoPromptResult struct {
 	err      error
 }
 
-func (u *UI) showSudoPasswordDialog(resultCh chan<- sudoPromptResult) {
+func (u *UI) showSudoPasswordDialog(resultCh chan<- sudoPromptResult, retry bool) {
 	window := u.activeWindow()
 	if window == nil {
 		resultCh <- sudoPromptResult{err: errSudoPromptCancelled}
 		return
 	}
 
-	prompt := widget.NewLabel(lang.X("sudo.prompt.message", "Enter your password to manage VPN connections:"))
+	promptText := lang.X("sudo.prompt.message", "Enter your password to manage VPN connections:")
+	if retry {
+		promptText = lang.X("sudo.prompt.retry_message", "Incorrect password. Try again:")
+	}
+	prompt := widget.NewLabel(promptText)
 	prompt.Wrapping = fyne.TextWrapWord
 
 	passEntry := widget.NewPasswordEntry()
