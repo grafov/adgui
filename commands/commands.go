@@ -36,6 +36,10 @@ import (
 
 const startDelay = 3 * time.Second // Начальная задержка
 
+// maxPasswordAttempts is how many times the sudo password dialog is shown for
+// one privileged operation before the operation is abandoned.
+const maxPasswordAttempts = 3
+
 var (
 	// ErrSudoPasswordRequired is returned when sudo auth was cancelled or empty.
 	ErrSudoPasswordRequired = errors.New("sudo password required")
@@ -44,7 +48,9 @@ var (
 )
 
 // PasswordPrompt requests the user's sudo password from the UI layer.
-type PasswordPrompt func() ([]byte, error)
+// retry is true when the previously entered password was rejected by sudo,
+// so the dialog can tell the user the last attempt was wrong.
+type PasswordPrompt func(retry bool) ([]byte, error)
 
 // messages captured from adguard-cli stdout
 const (
@@ -126,6 +132,9 @@ type VPNManager struct {
 	sudoEnv        *sudowrap.Env
 	passwordPrompt PasswordPrompt
 	promptMx       sync.Mutex
+	// sudoMx serializes password prompts so parallel privileged actions
+	// share one dialog and one cached password instead of racing.
+	sudoMx sync.Mutex
 }
 
 func New() *VPNManager {
@@ -170,9 +179,12 @@ func (v *VPNManager) SetPasswordPrompt(prompt PasswordPrompt) {
 }
 
 // EnsureSudoPassword validates or collects sudo credentials for privileged CLI operations.
-// When askpass is disabled, elevation relies on sudo -n only (ticket / NOPASSWD).
-// A valid sudo ticket is enough (wrapper uses sudo -n). Otherwise both the in-memory
-// password and the on-disk .pass file are required for the askpass path.
+// It is the single entry point for every privileged call: connect, disconnect, and
+// the resolv.conf install/mv/ln/rm run through it. When askpass is disabled,
+// elevation relies on sudo -n only (ticket / NOPASSWD). A valid sudo ticket is
+// enough (wrapper uses sudo -n). Otherwise both the in-memory password and the
+// on-disk .pass file are required for the askpass path. A wrong password is
+// asked again; the session password stays in memory for all later privileged calls.
 func (v *VPNManager) EnsureSudoPassword() error {
 	if v.sudoEnv == nil || !v.sudoEnv.Enabled() {
 		return nil
@@ -180,10 +192,12 @@ func (v *VPNManager) EnsureSudoPassword() error {
 	if !v.sudoEnv.AskpassEnabled() {
 		return nil
 	}
-	if sudowrap.ValidTicket("") {
-		return nil
-	}
-	if v.sudoEnv.ReadyForAskpass() {
+
+	v.sudoMx.Lock()
+	defer v.sudoMx.Unlock()
+
+	// Re-check under the lock: a parallel caller may have just stored it.
+	if v.sudoEnv.HasValidTicket() || v.sudoEnv.ReadyForAskpass() {
 		return nil
 	}
 
@@ -194,23 +208,44 @@ func (v *VPNManager) EnsureSudoPassword() error {
 		return ErrSudoPasswordPrompt
 	}
 
-	password, err := prompt()
-	if err != nil {
-		return err
+	for attempt := range maxPasswordAttempts {
+		password, err := prompt(attempt > 0)
+		if err != nil {
+			return err
+		}
+		if len(password) == 0 {
+			sudowrapZero(password)
+			return ErrSudoPasswordRequired
+		}
+		err = v.sudoEnv.SetPassword(password)
+		sudowrapZero(password)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sudowrap.ErrInvalidPassword) {
+			return err
+		}
+		// Wrong password: ask again. The dialog stays open for the next attempt.
 	}
-	defer sudowrapZero(password)
 
-	if len(password) == 0 {
-		return ErrSudoPasswordRequired
-	}
-	if err := v.sudoEnv.SetPassword(password); err != nil {
-		return err
-	}
-	return nil
+	return sudowrap.ErrInvalidPassword
 }
 
-// Close wipes sudo session secrets and removes the private wrapper directory.
+// SudoEnvForTest exposes the sudo wrapper environment for tests that need to
+// replace the real sudo ticket probe with a fake.
+func (v *VPNManager) SudoEnvForTest() *sudowrap.Env {
+	return v.sudoEnv
+}
+
+// Close finalizes the active connection history entry and wipes sudo session
+// secrets together with the private wrapper directory. It never disconnects
+// the VPN and never touches DNS: quitting the program keeps the tunnel up.
 func (v *VPNManager) Close() error {
+	// Runs before the sudoEnv check: the history must be saved even when the
+	// sudo environment is not set up (early return below). Repeat calls are
+	// safe because finalizeActiveConnectionLocked skips a missing entry.
+	v.finalizeActiveConnection()
+
 	if v.sudoEnv == nil {
 		return nil
 	}
@@ -977,6 +1012,12 @@ func adguardResolvConfPath() (string, error) {
 	return filepath.Join(home, ".local", "share", "adguardvpn-cli", "resolv.conf"), nil
 }
 
+// runPrivileged executes a privileged helper (install, mv, ln, rm) through the
+// sudo wrapper. It goes through the same EnsureSudoPassword gate as the VPN
+// connect/disconnect operations, so the password dialog is shown whenever the
+// helper needs elevation. When sudo rejects the credentials (expired ticket or
+// a password changed since it was cached), the stored password is dropped and
+// the user is asked again before the command is retried once.
 func (v *VPNManager) runPrivileged(name string, args ...string) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("privileged command name is required")
@@ -984,37 +1025,50 @@ func (v *VPNManager) runPrivileged(name string, args ...string) error {
 	if v.sudoEnv == nil {
 		return errors.New("sudo environment is not initialized")
 	}
-	if err := v.ensureSudoNonInteractive(); err != nil {
-		return err
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			// The cached password no longer works: forget it so the next
+			// EnsureSudoPassword call prompts for a fresh one.
+			v.sudoEnv.ClearPassword()
+		}
+		if err := v.EnsureSudoPassword(); err != nil {
+			return err
+		}
+		output, err := v.runPrivilegedOnce(name, args)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !sudowrap.IsAuthFailure(output) {
+			return err
+		}
 	}
+	return lastErr
+}
+
+// runPrivilegedOnce runs the helper once and returns the combined sudo output
+// alongside any error so the caller can classify an authentication failure.
+func (v *VPNManager) runPrivilegedOnce(name string, args []string) (string, error) {
 	cmd, err := v.sudoEnv.Command(name, args...)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	if err := cmd.Start(); err != nil {
-		return err
+		return "", err
 	}
 	_, done := v.registerCommand(name, args, cmd)
 	defer done()
 	if err := cmd.Wait(); err != nil {
 		msg := strings.TrimSpace(buf.String())
 		if msg == "" {
-			return fmt.Errorf("privileged %s: %w", name, err)
+			return msg, fmt.Errorf("privileged %s: %w", name, err)
 		}
-		return fmt.Errorf("privileged %s: %w (%s)", name, err, msg)
+		return msg, fmt.Errorf("privileged %s: %w (%s)", name, err, msg)
 	}
-	return nil
-}
-
-func (v *VPNManager) ensureSudoNonInteractive() error {
-	if v.sudoEnv == nil || !v.sudoEnv.Enabled() || !v.sudoEnv.AskpassEnabled() {
-		return nil
-	}
-	if sudowrap.ValidTicket("") || v.sudoEnv.PassFileExists() {
-		return nil
-	}
-	return ErrSudoPasswordRequired
+	return "", nil
 }

@@ -1,3 +1,17 @@
+2026-12-13  Alexander I.Grafov  <grafov@inet.name>
+
+	* commands/commands.go: Close() finalizes the active connection
+	  history entry before it wipes the sudo environment. Quitting the
+	  program from the tray used to lose the running VPN session: it was
+	  recorded only on a manual disconnect. The call runs before the
+	  sudoEnv check, so the entry is saved even when the sudo wrapper
+	  is not set up. The VPN stays connected and DNS is left alone.
+	* commands/close_history_test.go: regression tests for Close():
+	  the session gets EndedAt and lands in the saved history file, a
+	  second Close() adds no duplicate, Close() without a session adds
+	  nothing, and the connection state and the pending DNS backup are
+	  untouched.
+
 2026-11-20  Alexander I.Grafov  <grafov@inet.name>
 
 	* commands/commands.go: DNSSubstituted reports when adgui owns
