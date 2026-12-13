@@ -204,6 +204,43 @@ var _ = Describe("sudowrap", func() {
 		Expect(env.PassFileExists()).To(BeFalse())
 	})
 
+	It("IsAuthFailure classifies sudo auth rejections", func() {
+		Expect(sudowrap.IsAuthFailure("sudo: 1 incorrect password attempt")).To(BeTrue())
+		Expect(sudowrap.IsAuthFailure("sudo: a password is required")).To(BeTrue())
+		Expect(sudowrap.IsAuthFailure("sudo: no password was provided")).To(BeTrue())
+		Expect(sudowrap.IsAuthFailure("sudo: 1 incorrect password try")).To(BeFalse())
+		Expect(sudowrap.IsAuthFailure("sudo: sorry, you must have a tty to run sudo")).To(BeFalse())
+		Expect(sudowrap.IsAuthFailure("install: cannot stat 'x': No such file")).To(BeFalse())
+		Expect(sudowrap.IsAuthFailure("")).To(BeFalse())
+	})
+
+	It("Setup wipes a stale password left by a previous session with the same PID", func() {
+		oldXDG := os.Getenv("XDG_RUNTIME_DIR")
+		Expect(os.Setenv("XDG_RUNTIME_DIR", GinkgoT().TempDir())).To(Succeed())
+		defer func() {
+			if oldXDG == "" {
+				_ = os.Unsetenv("XDG_RUNTIME_DIR")
+			} else {
+				_ = os.Setenv("XDG_RUNTIME_DIR", oldXDG)
+			}
+		}()
+
+		env, err := sudowrap.Setup(true, true)
+		Expect(err).NotTo(HaveOccurred())
+
+		stalePass := filepath.Join(env.Dir(), ".pass")
+		Expect(os.WriteFile(stalePass, []byte("old-secret\n"), 0o600)).To(Succeed())
+
+		// A restart with the same PID resolves the same runtime dir; the
+		// leftover askpass secret must not survive it.
+		second, err := sudowrap.Setup(true, true)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = second.Close() }()
+		Expect(second.Dir()).To(Equal(env.Dir()))
+		Expect(second.PassFileExists()).To(BeFalse())
+		Expect(second.HasPassword()).To(BeFalse())
+	})
+
 	It("disabled Setup returns env without runtime dir", func() {
 		env, err := sudowrap.Setup(false, false)
 		Expect(err).NotTo(HaveOccurred())

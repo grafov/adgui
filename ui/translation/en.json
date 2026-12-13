@@ -108,6 +108,7 @@
     "ip_region.cache.checked_at": "checked at {{.Time}}",
     "sudo.prompt.title": "Administrator Authentication",
     "sudo.prompt.message": "Enter your password to manage VPN connections:",
+    "sudo.prompt.retry_message": "Incorrect password. Try again:",
     "sudo.prompt.placeholder": "Password",
     "sudo.prompt.confirm": "OK",
     "sudo.prompt.cancel": "Cancel",

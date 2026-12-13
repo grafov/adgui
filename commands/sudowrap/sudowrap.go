@@ -68,6 +68,11 @@ type Env struct {
 	pass     []byte
 	passMx   sync.Mutex
 	realSudo string
+
+	// ticketCheck and warm are test seams: nil means the real
+	// sudo -n -v probe and sudo -A -v warmup run.
+	ticketCheck func() bool
+	warm        func(password []byte) error
 }
 
 // Setup creates a private runtime directory with sudo and askpass wrapper scripts.
@@ -109,6 +114,12 @@ func createRuntimeDir() (string, error) {
 
 	pid := os.Getpid()
 	dir := filepath.Join(base, "adgui", strconv.Itoa(pid))
+	// A previous session that crashed may have left a directory with the same
+	// PID, including an askpass .pass file. Wipe it so the password is never
+	// reused across GUI restarts.
+	if err := os.RemoveAll(dir); err != nil {
+		return os.MkdirTemp("", "adgui-sudo-")
+	}
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return os.MkdirTemp("", "adgui-sudo-")
 	}
@@ -226,7 +237,29 @@ func (e *Env) NeedsPrompt() bool {
 	if e == nil || !e.enabled || !e.askpass {
 		return false
 	}
-	return !ValidTicket(e.realSudo) && !e.ReadyForAskpass()
+	return !e.HasValidTicket() && !e.ReadyForAskpass()
+}
+
+// HasValidTicket reports whether sudo credentials are currently cached. It is
+// the entry point the commands layer uses before asking for a password.
+func (e *Env) HasValidTicket() bool {
+	if e == nil {
+		return false
+	}
+	if e.ticketCheck != nil {
+		return e.ticketCheck()
+	}
+	return ValidTicket(e.realSudo)
+}
+
+// SetAuthSeamForTest replaces the sudo ticket probe and password warmup with
+// fakes. It exists for tests only; production code leaves both nil.
+func (e *Env) SetAuthSeamForTest(ticketCheck func() bool, warm func(password []byte) error) {
+	if e == nil {
+		return
+	}
+	e.ticketCheck = ticketCheck
+	e.warm = warm
 }
 
 // ValidTicket reports whether sudo credentials are currently cached.
@@ -368,7 +401,7 @@ func (e *Env) SetPassword(password []byte) error {
 		return err
 	}
 
-	if err := e.warmTicket(); err != nil {
+	if err := e.warmCredential(copyPass); err != nil {
 		e.ClearPassword()
 		zeroBytes(copyPass)
 		return err
@@ -389,6 +422,32 @@ func (e *Env) writePasswordFile(password []byte) error {
 	return os.Chmod(passPath, passPerm)
 }
 
+// IsAuthFailure reports whether a privileged command failed because sudo did
+// not accept credentials: a wrong or missing password, an expired ticket, or a
+// rejected PAM authentication. It is the single classifier for sudo auth errors
+// used by ticket warmup and by privileged command retry logic.
+func IsAuthFailure(output string) bool {
+	lower := strings.ToLower(output)
+	switch {
+	case strings.Contains(lower, "incorrect password attempt"),
+		strings.Contains(lower, "a password is required"),
+		strings.Contains(lower, "no password was provided"),
+		strings.Contains(lower, "sorry, try again"),
+		strings.Contains(lower, "authentication failure"):
+		return true
+	}
+	return false
+}
+
+// warmCredential validates the freshly stored password, through the test hook
+// when one is set, otherwise via the real sudo -A -v ticket warmup.
+func (e *Env) warmCredential(password []byte) error {
+	if e.warm != nil {
+		return e.warm(password)
+	}
+	return e.warmTicket()
+}
+
 // warmTicket validates credentials via sudo -A (askpass), never via interactive TTY or -S stdin.
 func (e *Env) warmTicket() error {
 	cmd := exec.Command(e.realSudo, "-A", "-v")
@@ -402,11 +461,7 @@ func (e *Env) warmTicket() error {
 
 	if err := cmd.Run(); err != nil {
 		combined := stderr.String() + stdout.String()
-		lower := strings.ToLower(combined)
-		if strings.Contains(lower, "password") ||
-			strings.Contains(lower, "incorrect") ||
-			strings.Contains(lower, "sorry") ||
-			strings.Contains(lower, "authentication") {
+		if IsAuthFailure(combined) {
 			return ErrInvalidPassword
 		}
 		return fmt.Errorf("sudo ticket warmup failed: %w (%s)", err, strings.TrimSpace(combined))
