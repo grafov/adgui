@@ -34,7 +34,9 @@ import (
 	"adgui/locations"
 )
 
-const startDelay = 3 * time.Second // Начальная задержка
+// startDelay is how long a status check requested through checkReqs waits
+// before running. The very first check runs at once (see statusCheckLoop).
+const startDelay = 3 * time.Second
 
 // maxPasswordAttempts is how many times the sudo password dialog is shown for
 // one privileged operation before the operation is abandoned.
@@ -122,6 +124,12 @@ type VPNManager struct {
 	history          []ConnectionHistoryEntry
 	activeConnection *ConnectionHistoryEntry
 
+	// startedAt is the moment the manager was created. A VPN found already
+	// running by the first status poll is recorded in the history from this
+	// moment, not from the moment the poll happened to finish. Written once
+	// in New and read-only afterwards, so it needs no lock.
+	startedAt time.Time
+
 	// command queue tracking
 	queueMx       sync.Mutex
 	runningCmds   map[uint64]*exec.Cmd
@@ -138,10 +146,12 @@ type VPNManager struct {
 }
 
 func New() *VPNManager {
+	startedAt := time.Now()
 	mgr := VPNManager{
 		checkReqs:   make(chan struct{}, 1),
 		runningCmds: make(map[uint64]*exec.Cmd),
 		cmdInfos:    make(map[uint64]RunningCommand),
+		startedAt:   startedAt,
 	}
 	if history, err := LoadConnectionHistory(); err != nil {
 		fmt.Printf("load connections history error: %v\n", err)
@@ -637,7 +647,16 @@ func (v *VPNManager) ConnectToLocation(loc locations.Location) {
 	}
 }
 
+// applyConnected records a connection established from now on: an explicit
+// connect by the user, or a connection the app itself has just made.
 func (v *VPNManager) applyConnected(loc locations.Location) {
+	v.applyConnectedAt(loc, time.Now())
+}
+
+// applyConnectedAt is applyConnected with the session start time given by the
+// caller. startedAt is used only when a new history entry is opened; a repeat
+// report of the same location leaves the existing entry untouched.
+func (v *VPNManager) applyConnectedAt(loc locations.Location, startedAt time.Time) {
 	v.statemx.Lock()
 	wasConnected := v.isConnected
 	prevLoc := v.connectedLocation
@@ -647,7 +666,7 @@ func (v *VPNManager) applyConnected(loc locations.Location) {
 	callback := v.onStatusChange
 	v.statemx.Unlock()
 
-	v.updateConnectionHistory(wasConnected, prevLoc, loc)
+	v.updateConnectionHistory(wasConnected, prevLoc, loc, startedAt)
 
 	if callback != nil {
 		callback()
@@ -676,27 +695,34 @@ func locationsEqual(a, b locations.Location) bool {
 	return strings.EqualFold(a.City, b.City) && strings.EqualFold(a.Country, b.Country)
 }
 
-func (v *VPNManager) updateConnectionHistory(wasConnected bool, prevLoc, newLoc locations.Location) {
+// updateConnectionHistory opens a history entry for newLoc when the app was
+// not connected before, or when the location changed (the previous entry is
+// finalized first). A repeated report of the same location changes nothing.
+// startedAt is the start time of the entry that may be opened.
+func (v *VPNManager) updateConnectionHistory(wasConnected bool, prevLoc, newLoc locations.Location, startedAt time.Time) {
 	v.historyMx.Lock()
 	defer v.historyMx.Unlock()
 
 	if wasConnected && !locationsEqual(prevLoc, newLoc) {
 		v.finalizeActiveConnectionLocked()
-		v.startActiveConnectionLocked(newLoc)
+		v.startActiveConnectionLocked(newLoc, startedAt)
 		return
 	}
 	if !wasConnected {
-		v.startActiveConnectionLocked(newLoc)
+		v.startActiveConnectionLocked(newLoc, startedAt)
 	}
 }
 
-func (v *VPNManager) startActiveConnectionLocked(loc locations.Location) {
-	now := time.Now()
+// startActiveConnectionLocked opens a new active history entry. The caller
+// holds historyMx and passes the session start time explicitly: it is the
+// application start for a VPN found already running, otherwise the current
+// moment.
+func (v *VPNManager) startActiveConnectionLocked(loc locations.Location, startedAt time.Time) {
 	entry := ConnectionHistoryEntry{
 		City:      loc.City,
 		Country:   loc.Country,
 		Ping:      loc.Ping,
-		StartedAt: now,
+		StartedAt: startedAt,
 	}
 	v.activeConnection = &entry
 }
@@ -899,9 +925,12 @@ func (v *VPNManager) SetSiteExclusionsMode(mode SiteExclusionMode, domains []str
 	return nil
 }
 
+// statusCheckLoop is the only status poller. The first check runs at once:
+// when the app starts with the VPN already up, the running session has to be
+// found and recorded without waiting for the user to connect explicitly. The
+// loop runs in its own goroutine, so New returns before the CLI is invoked.
 func (v *VPNManager) statusCheckLoop() {
-	time.Sleep(startDelay)
-	v.checkStatus()
+	v.checkStatusAt(v.startedAt)
 
 	// Regular checks
 	v.statusTicker = time.NewTicker(60 * time.Second)
@@ -927,7 +956,14 @@ func (v *VPNManager) shouldLogStatusCheck(key string) bool {
 	return true
 }
 
+// checkStatus polls the CLI once. A session it finds running starts now.
 func (v *VPNManager) checkStatus() {
+	v.checkStatusAt(time.Now())
+}
+
+// checkStatusAt is checkStatus with the start time used for a session that
+// this poll finds running for the first time.
+func (v *VPNManager) checkStatusAt(startedAt time.Time) {
 	seq := v.connectionSeq()
 	output, err := v.executeCommand("status")
 	if err != nil {
@@ -964,7 +1000,7 @@ func (v *VPNManager) checkStatus() {
 		if v.shouldLogStatusCheck("connected:" + locationName) {
 			fmt.Printf("status check: connected to %s\n", locationName)
 		}
-		v.applyConnected(loc)
+		v.applyConnectedAt(loc, startedAt)
 		if v.syncDNS(output, seq) {
 			v.notifyStatusChange()
 		}

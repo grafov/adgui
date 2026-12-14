@@ -62,9 +62,13 @@ var (
 // Env holds an isolated runtime directory with sudo and askpass wrappers.
 // PATH is only injected into child processes via Apply; the parent process PATH is never changed.
 type Env struct {
-	enabled  bool
-	askpass  bool
-	dir      string
+	enabled bool
+	askpass bool
+	dir     string
+	// dirMx guards dir, the only field that changes after Setup: Close
+	// clears it while the status loop may still be preparing a CLI call.
+	// enabled and askpass are set once by Setup and never change.
+	dirMx    sync.Mutex
 	pass     []byte
 	passMx   sync.Mutex
 	realSudo string
@@ -205,6 +209,14 @@ func (e *Env) Dir() string {
 	if e == nil {
 		return ""
 	}
+	return e.wrapperDir()
+}
+
+// wrapperDir is the directory the wrappers live in, empty when the wrapper is
+// disabled or was closed.
+func (e *Env) wrapperDir() string {
+	e.dirMx.Lock()
+	defer e.dirMx.Unlock()
 	return e.dir
 }
 
@@ -220,10 +232,14 @@ func (e *Env) HasPassword() bool {
 
 // PassFileExists reports whether the on-disk askpass secret file is present.
 func (e *Env) PassFileExists() bool {
-	if e == nil || e.dir == "" {
+	if e == nil {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(e.dir, passName))
+	dir := e.wrapperDir()
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, passName))
 	return err == nil
 }
 
@@ -292,10 +308,11 @@ func (e *Env) Command(name string, args ...string) (*exec.Cmd, error) {
 
 	argv := append([]string{name}, args...)
 	var cmd *exec.Cmd
-	if e.enabled && e.dir != "" {
-		wrapper := filepath.Join(e.dir, sudoName)
+	dir := e.wrapperDir()
+	if e.enabled && dir != "" {
+		wrapper := filepath.Join(dir, sudoName)
 		cmd = exec.Command(wrapper, argv...)
-		cmd.Env = buildChildEnv(e.dir, e.askpass)
+		cmd.Env = buildChildEnv(dir, e.askpass)
 	} else {
 		if e.realSudo == "" {
 			return nil, errors.New("sudo not found")
@@ -310,10 +327,14 @@ func (e *Env) Command(name string, args ...string) (*exec.Cmd, error) {
 // Apply injects a filtered child environment with wrapper PATH and SUDO_ASKPASS.
 // Parent process environment is never modified.
 func (e *Env) Apply(cmd *exec.Cmd) {
-	if e == nil || !e.enabled || e.dir == "" || cmd == nil {
+	if e == nil || !e.enabled || cmd == nil {
 		return
 	}
-	cmd.Env = buildChildEnv(e.dir, e.askpass)
+	dir := e.wrapperDir()
+	if dir == "" {
+		return
+	}
+	cmd.Env = buildChildEnv(dir, e.askpass)
 }
 
 // buildChildEnv builds a whitelist-based environment for CLI and sudo children.
@@ -415,7 +436,7 @@ func (e *Env) SetPassword(password []byte) error {
 }
 
 func (e *Env) writePasswordFile(password []byte) error {
-	passPath := filepath.Join(e.dir, passName)
+	passPath := filepath.Join(e.wrapperDir(), passName)
 	if err := os.WriteFile(passPath, append(password, '\n'), passPerm); err != nil {
 		return err
 	}
@@ -451,7 +472,7 @@ func (e *Env) warmCredential(password []byte) error {
 // warmTicket validates credentials via sudo -A (askpass), never via interactive TTY or -S stdin.
 func (e *Env) warmTicket() error {
 	cmd := exec.Command(e.realSudo, "-A", "-v")
-	cmd.Env = buildChildEnv(e.dir, true)
+	cmd.Env = buildChildEnv(e.wrapperDir(), true)
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
@@ -479,10 +500,11 @@ func (e *Env) ClearPassword() {
 	e.pass = nil
 	e.passMx.Unlock()
 
-	if e.dir == "" {
+	dir := e.wrapperDir()
+	if dir == "" {
 		return
 	}
-	passPath := filepath.Join(e.dir, passName)
+	passPath := filepath.Join(dir, passName)
 	data, err := os.ReadFile(passPath)
 	if err == nil {
 		zeroBytes(data)
@@ -490,18 +512,25 @@ func (e *Env) ClearPassword() {
 	_ = os.Remove(passPath)
 }
 
-// Close clears secrets and removes the runtime directory.
+// Close clears secrets and removes the runtime directory. It is safe to call
+// while another goroutine is preparing a CLI command: the directory is
+// detached under dirMx, and a command prepared after that runs without the
+// wrapper, as it does with the wrapper disabled.
 func (e *Env) Close() error {
 	if e == nil {
 		return nil
 	}
 	e.ClearPassword()
-	if e.dir == "" {
+
+	e.dirMx.Lock()
+	dir := e.dir
+	e.dir = ""
+	e.dirMx.Unlock()
+
+	if dir == "" {
 		return nil
 	}
-	err := os.RemoveAll(e.dir)
-	e.dir = ""
-	return err
+	return os.RemoveAll(dir)
 }
 
 func zeroBytes(b []byte) {

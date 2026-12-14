@@ -52,11 +52,30 @@ var _ = Describe("Command Queue Tracking and Killing", func() {
 		oldAdguardCmd  string
 	)
 
+	// newSettledManager creates a manager and waits until its initial status
+	// poll is over. New() runs that poll at once in the background, and the
+	// tests below count the queue, so they must start from a manager that is
+	// past its first poll. The recorded status line is the completion sign:
+	// checkStatus stores it after the CLI call returned, so by then the poll
+	// has left the queue.
+	newSettledManager := func() *commands.VPNManager {
+		mgr := commands.New()
+		DeferCleanup(func() { _ = mgr.Close() })
+
+		Eventually(mgr.Status, 5*time.Second, 10*time.Millisecond).Should(ContainSubstring("disconnected"))
+		Expect(mgr.RunningCommands()).To(BeEmpty())
+		return mgr
+	}
+
 	BeforeEach(func() {
-		// Create a temporary executable shell script that sleeps
+		// Create a temporary executable shell script: status answers at
+		// once, because New() polls it in the background right away and
+		// that poll must not sit in the queue; other commands sleep.
 		f, err := os.CreateTemp("", "fake-adguard-*.sh")
 		Expect(err).NotTo(HaveOccurred())
-		_, err = f.WriteString("#!/bin/sh\nexec sleep 10\n")
+		_, err = f.WriteString("#!/bin/sh\n" +
+			"case \"$1\" in status) echo 'VPN is disconnected'; exit 0 ;; esac\n" +
+			"exec sleep 10\n")
 		Expect(err).NotTo(HaveOccurred())
 		err = f.Close()
 		Expect(err).NotTo(HaveOccurred())
@@ -84,7 +103,7 @@ var _ = Describe("Command Queue Tracking and Killing", func() {
 
 	Context("when executing long-running CLI command", func() {
 		It("should register command in queue, notify callbacks, and remove on completion after kill", func() {
-			mgr := commands.New()
+			mgr := newSettledManager()
 
 			var callbackCount int32
 			mgr.SetCommandQueueChangeCallback(func() {
@@ -130,7 +149,7 @@ var _ = Describe("Command Queue Tracking and Killing", func() {
 		})
 
 		It("should terminate all commands when KillAllCommands is called", func() {
-			mgr := commands.New()
+			mgr := newSettledManager()
 
 			// Run License() in a goroutine
 			go func() { _ = mgr.License() }()

@@ -1,3 +1,32 @@
+2026-12-14  Alexander I.Grafov  <grafov@inet.name>
+
+	* commands/commands.go: a VPN that is already running when the app
+	  starts is recorded in the connections history at once. The first
+	  status poll runs immediately in the existing status loop instead
+	  of after a 3 second delay, and the session it finds is counted
+	  from the application start (VPNManager.startedAt), not from the
+	  moment the CLI calls complete. The start time travels through
+	  checkStatusAt -> applyConnectedAt -> updateConnectionHistory ->
+	  startActiveConnectionLocked as an explicit argument, so no shared
+	  mutable state is involved. A repeated poll of the same location
+	  keeps the original start, a location change finalizes the first
+	  entry and opens a new one with the current time, and an explicit
+	  connect by the user still starts from now. Close() is unchanged.
+	* commands/startup_history_test.go: tests for the startup session
+	  detection (fixed start time, idempotent repeat polls, location
+	  switch, connect after a disconnect, explicit connect, Close()).
+	* commands/commands_test.go: New() polls the status right away, so
+	  the queue tests answer `status` instantly from the fake CLI and
+	  wait for the initial poll to settle before counting the queue.
+	* commands/close_history_test.go: the session helper passes the
+	  start time explicitly.
+	* commands/sudowrap/sudowrap.go: Env.dir is guarded by a mutex.
+	  The immediate first status poll made `go test -race` report a real
+	  race: Close() cleared the directory while the status loop was
+	  reading it in Apply(). Close() now detaches the directory under the
+	  lock and a command prepared after that runs without the wrapper,
+	  as it does with the wrapper disabled.
+
 2026-12-13  Alexander I.Grafov  <grafov@inet.name>
 
 	* commands/commands.go: Close() finalizes the active connection

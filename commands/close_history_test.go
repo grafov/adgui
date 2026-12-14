@@ -39,14 +39,20 @@ func isolateDataDir(t *testing.T) {
 }
 
 // newActiveSessionManager builds a manager that mirrors a live VPN session:
-// the connected state plus an open connection history entry. It is created by
-// hand rather than through New so no status loop runs and no CLI command is
-// issued behind the test's back.
+// the connected state plus an open connection history entry started now. It is
+// created by hand rather than through New so no status loop runs and no CLI
+// command is issued behind the test's back.
 func newActiveSessionManager(loc locations.Location) *VPNManager {
+	return newActiveSessionManagerAt(loc, time.Now())
+}
+
+// newActiveSessionManagerAt is newActiveSessionManager with an explicit start
+// time of the open history entry.
+func newActiveSessionManagerAt(loc locations.Location, startedAt time.Time) *VPNManager {
 	mgr := &VPNManager{}
 
 	mgr.historyMx.Lock()
-	mgr.startActiveConnectionLocked(loc)
+	mgr.startActiveConnectionLocked(loc, startedAt)
 	mgr.historyMx.Unlock()
 
 	mgr.statemx.Lock()
